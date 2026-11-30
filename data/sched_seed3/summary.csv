@@ -1,0 +1,6 @@
+block,strategy,makespan_s,mean_wait_s,mean_turnaround_s,max_turnaround_s,mean_slowdown,max_slowdown
+256,sequential,7.2973,1.8678,2.3637,4.8813,93.010,757.322
+256,all_compete,7.8210,1.3720,2.0701,6.5958,27.655,166.294
+256,sjf_fit,7.8117,1.3692,2.0660,6.5865,27.568,165.467
+256,ljf_fit,7.8487,1.5167,2.2997,6.7493,31.278,166.881
+256,round_robin,7.3620,1.2148,1.7916,6.1367,17.613,65.187

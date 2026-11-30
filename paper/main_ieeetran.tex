@@ -1,0 +1,360 @@
+% =====================================================================
+% Elastic Thread Allocation for Concurrent CUDA Kernels -- IEEE Access draft
+%
+% NOTE ON TEMPLATE: the official ieeeaccess.cls was not found in the local
+% MiKTeX installation, so this draft uses IEEEtran [journal] and mimics the
+% IEEE Access structure. To switch, download ieeeaccess.cls from the IEEE
+% Access author kit and move title/author/abstract/keywords to its macros.
+% All numbers come from paper/tables/key_numbers.json and
+% paper/tables/extra_numbers.json (analysis/paper_analysis.py, extra_numbers.py).
+% Tables (tables/*.tex) are bare tabulars; captions live here.
+% =====================================================================
+\documentclass[journal]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage[hyphens]{url}
+\usepackage{xcolor}
+
+\hyphenation{grid-stride}
+
+\newcommand{\NumSeedsA}{8}
+\newcommand{\NumSeedsB}{8}
+
+\newcommand{\figorbox}[3]{% file, width, label text
+  \IfFileExists{#1}{\includegraphics[width=#2]{#1}}{\fbox{\parbox{0.9\linewidth}{\centering\footnotesize\textsc{Missing figure:} #3}}}}
+\newcommand{\tabinput}[2]{% file, label
+  \IfFileExists{#1}{\input{#1}}{\fbox{\parbox{0.9\linewidth}{\centering\footnotesize\textsc{Missing table:} #2}}}}
+
+\begin{document}
+
+\title{Elastic Thread Allocation for Concurrent CUDA Kernels: Scheduling GPU Jobs Under a Resident-Thread Budget}
+
+\author{\IEEEauthorblockN{Author Name}
+\IEEEauthorblockA{Affiliation, City, Country\
+Corresponding author: Author Name (email@example.org)}
+\thanks{This work was supported in part by [funding placeholder].}}
+
+\markboth{IEEE Access, Draft}{Author Name: Elastic Thread Allocation for Concurrent CUDA Kernels}
+\maketitle
+
+\begin{abstract}
+When several jobs share one graphics processing unit, each kernel's launch configuration is normally fixed by its programmer. We study how to resize launches to the current load, using a small model in which the device has a resident-thread capacity, each job requests a thread count, and kernels are grid-stride loops issued in slices so that a job's thread count can change between slices. We implement fixed-request policies, a moldable policy, and four elastic allocators: equal share, work-proportional, shortest-remaining-time-style, and surplus sharing. One fixed-request baseline orders jobs by the same runtime estimates that elastic allocators use. On one laptop device with 14 synthetic jobs and twelve strategies, over 32 paired runs (four loads, eight seeds), the shortest-remaining-time-style allocator lowers makespan by 30.2\% and mean turnaround by 55.8\% relative to the best fixed-request policy for each metric; equal share, which uses no runtime estimate, lowers them by 28.7\% and 45.2\%. Giving a rigid scheduler runtime information improves mean turnaround by only 2.3\% over ordering by requested threads. Across eight conditions, the shortest-remaining-time-style allocator stays within 0.3\% of the best strategy on mean makespan and turnaround, whereas concurrent fixed-request policies are, in their worst conditions, 1.7 to 2.0 times the best makespan and 3.3 to 3.5 times the best turnaround. Equal share has worse turnaround than the best fixed policy when job work is proportional to the request. The workload is synthetic and only one device was tested.
+\end{abstract}
+
+\begin{IEEEkeywords}
+CUDA, GPU scheduling, concurrent kernel execution, malleable jobs, thread-block size, resource allocation, shortest remaining processing time.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{G}{PUs} are routinely shared by several kernels or jobs, whether through CUDA streams inside one process, multiple processes, or container platforms. In all these settings a kernel's launch configuration, that is, its block size and grid size, is chosen by the programmer before the kernel meets its co-runners. The CUDA runtime and the hardware block scheduler then place the launched blocks as resources free up, with a leftover policy in which blocks of an earlier kernel are dispatched first and later kernels receive what remains \cite{gilman2021characterizing,adriaens2012spatial}. A kernel that happened to request few threads keeps requesting few threads even when most of the machine is idle, and a kernel that requested many threads keeps them even when ten other jobs are waiting.
+
+A large body of work tunes the launch configuration of a single kernel running alone \cite{vanwerkhoven2019kerneltuner,nugteren2015cltune,petrovic2020ktt,rasch2021atf,willemsen2021bayesian,schoonhoven2023benchmarking}. A second body of work decides which kernels to co-run and how to partition SMs or blocks among them \cite{zhong2014kernelet,pai2013elastic,wang2016smk,xu2016warped,allen2019slate,strati2024orion,zhao2025tally}. The question of how a job's thread count should respond to the instantaneous load is, as far as we could determine, rarely studied directly. Ikram et al.\ measure how varying block size changes power and energy for single kernels and conclude with the open question: ``it would also be interesting to investigate how the system will react in the concurrent execution mode with respect to variation in kernel configuration'' \cite{ikram2022investigating}. This paper takes a first step on the scheduling side of that question.
+
+We make the problem concrete with a deliberately simple model. The GPU is characterized by a resident-thread capacity $C$ obtained from the occupancy API. A job requests a number of threads, and its kernel is a grid-stride loop, so the job runs correctly with \emph{any} thread count; its data size and its thread count are independent. Work is issued as a sequence of slices (separate kernel launches), which gives the scheduler a point at which it can change a job's grid. Under this model the classical menu of CPU job-scheduling policies applies almost verbatim, and a new family of policies, in which the scheduler picks thread counts, becomes possible.
+
+\textbf{Contributions.}
+\begin{itemize}
+\item We formulate GPU job scheduling under a resident-thread budget, where a job's thread count is either fixed at its requested value or chosen by the scheduler, and give an implementation based on grid-stride kernels issued in slices with a per-pass item cursor so that a grid change mid-job preserves exactly-once processing.
+\item We implement twelve strategies: seven fixed-request policies (sequential, FCFS, smallest-request-first (SJF), LJF with backfilling, round robin, unlimited, and shortest-solo-time-first with backfilling), a moldable FCFS policy, and four elastic allocators (equal, work-proportional, SRPT-style, and a surplus-sharing ablation that keeps each job's request), and describe the allocator precisely.
+\item We evaluate them on an RTX 3050 Laptop GPU with makespan, turnaround, slowdown (mean, 95th percentile, maximum), Jain fairness on normalized progress, and thread utilization, over four load levels (eight seeds each), three block sizes, and a second job mix in which work is matched to requests, and summarize robustness by worst-case regret over all eight conditions.
+\item We identify a robust choice and report negative and mixed findings: the SRPT-style allocator is within 0.3\% of the best strategy on mean makespan and turnaround in every condition, whereas equal-share and work-proportional allocation lose to the best fixed policy in mean turnaround when work is proportional to the request; preserving requests (surplus ablation) costs turnaround; work-proportional allocation worsens slowdown; and moldable start-time sizing gives no significant benefit over the best fixed-request policy. A rigid baseline that receives the same measured solo times as the remaining-time-aware allocators gains little over ordering by requested threads, and the elastic gains persist against it (Section~\ref{sec:results}, Section~\ref{sec:discussion}).
+\end{itemize}
+
+The rest of the paper is organized as follows. Section~\ref{sec:related} reviews related work, Section~\ref{sec:model} defines the model, Section~\ref{sec:method} describes the strategies and the elastic allocator, Section~\ref{sec:setup} the experimental setup, Section~\ref{sec:results} the results, Section~\ref{sec:discussion} discusses implications and limits, and Section~\ref{sec:conclusion} concludes.
+
+\section{Related Work}\label{sec:related}
+
+\subsection{Launch-configuration autotuning}
+Kernel Tuner, CLTune, KTT, and ATF search the space of block sizes and other tunable parameters for one kernel by measurement \cite{vanwerkhoven2019kerneltuner,nugteren2015cltune,petrovic2020ktt,rasch2021atf}, and later work improves the search with Bayesian optimization and benchmarks optimizers across GPUs \cite{willemsen2021bayesian,schoonhoven2023benchmarking}. NVIDIA's occupancy API provides a heuristic block size \cite{nvidia2025cudaguide,nvidia2025bestpractices}, but occupancy is not performance \cite{volkov2010lower}, and model-based approaches for energy-oriented configuration are reported as single-kernel \cite{rajput2026flipflop}. Ikram et al.\ study block-size effects on power and energy for isolated kernels \cite{ikram2022investigating}. All of these choose a launch configuration for a kernel that runs alone; we instead vary the thread count of a running job in response to its co-runners, and use the occupancy API only to compute the capacity $C$.
+
+\subsection{Concurrent kernel execution and spatial sharing}
+Spatial multitasking assigns SMs to kernels \cite{adriaens2012spatial}, preemption mechanisms allow a running kernel to be displaced \cite{tanasic2014preemptive}, and finer-grained schemes share resources inside an SM \cite{gregg2012kernelmerge,wang2016smk,xu2016warped}. Kernel merging, fusion, and horizontal fusion combine kernels so that their resources complement each other \cite{gregg2012kernelmerge,zhao2022tacker,li2022hfuse}. Model-based analysis predicts which kernels benefit from running concurrently \cite{yu2017moka}. Closest in mechanism to our work are Kernelet, which slices kernels and schedules slices to co-run complementary kernels \cite{zhong2014kernelet}, Elastic Kernels, which alter a kernel's resource footprint to increase concurrency \cite{pai2013elastic}, and Slate, which makes the thread-block count of a kernel adjustable at run time for workload-aware sharing \cite{allen2019slate}. The persistent-threads style of GPU programming decouples the number of threads from the work and underlies the grid-stride formulation we use \cite{gupta2012persistent}. We differ from these systems in the question asked: we do not pair kernels by their resource profiles, but study how simple, profile-light allocation rules that only see thread counts and remaining work compare as the load changes, and we compare them with the CPU-scheduling policies they resemble.
+
+\subsection{GPU sharing systems}
+Platforms for deep-learning workloads multiplex GPUs between jobs: Orion schedules at operator granularity using interference awareness \cite{strati2024orion}, Tally provides non-intrusive performance isolation by transforming and scheduling kernels \cite{zhao2025tally}, REEF achieves microsecond-scale preemption for inference \cite{han2022reef}, TGS shares GPUs transparently in container clouds \cite{wu2023tgs}, and Mosaic predicts kernel-level interference to give latency guarantees \cite{strati2026mosaic}. NVIDIA's MPS and MIG offer hardware or driver-level partitioning of a device among processes \cite{nvidia2025mps,nvidia2025mig}. These systems partition or prioritize; they take each kernel's launch configuration as given. Our elastic allocator is complementary: it could sit above such a mechanism and set the thread budget that each tenant's kernels should use.
+
+\subsection{Moldable and malleable job scheduling}
+Parallel-job scheduling distinguishes rigid jobs (a fixed processor count), moldable jobs (the count is chosen once, at start), evolving jobs (the job itself changes its demand), and malleable jobs (the system changes the count during execution) \cite{feitelson1996toward,feitelson1997theory}. Backfilling lets small jobs run ahead of a blocked queue head without delaying it, in the EASY scheme of the ANL/IBM SP system \cite{lifka1995anl}, and its interaction with user runtime estimates has been studied \cite{mualem2001utilization}. In this taxonomy our fixed-request policies (\texttt{fcfs}, \texttt{sjf}, \texttt{ljf}, and \texttt{sjf\_time}, which orders by estimated solo time with backfilling) are rigid, \texttt{moldable\_fcfs} is moldable, and the \texttt{elastic\_*} allocators are malleable, since they resize every running job's grid at each work slice.
+
+Two classical results motivate the elastic allocators. Equipartition, which divides processors equally among the running jobs and reallocates on arrivals and completions, was studied as a dynamic space-sharing policy for multiprogrammed multiprocessors \cite{mccann1993dynamic}, and is competitive for malleable jobs with unknown work, including under arbitrary speedup curves \cite{edmonds1999dark,edmonds2012scalably}; our equal-share allocator is its block-granular analogue. Shortest remaining processing time minimizes mean response time on a single server \cite{schrage1968proof}, and heSRPT extends the idea to parallel jobs with a sublinear speedup function, allocating more processors to shorter jobs \cite{berg2020hesrpt}; our SRPT-style allocator, which gives the shortest job up to half the capacity, is a heuristic in this family. We do not inherit the guarantees of these results. The theory assumes a speedup model (heSRPT's is a power law with sublinear exponent; the equipartition analyses use arbitrary or nondecreasing curves) and, for the optimality or competitiveness statements, particular objectives and information. Our setting instead assumes near-linear speedup through grid-stride kernels and has no explicit model of preemption or reconfiguration cost beyond slice-launch overhead, and our allocators use measured solo times as remaining-work estimates, so we make no optimality or competitive-ratio claim and treat the policies as empirical heuristics.
+
+\section{Problem Model}\label{sec:model}
+
+\subsection{Resident-thread capacity}
+For a block size $B$ and kernel $k$ let $m_k(B)$ be the maximum number of active blocks per SM reported by \texttt{cudaOccupancyMaxActive\-Blocks\-Per\-Multiprocessor}. With $S$ SMs the capacity is
+\begin{equation}
+C(B) = S \cdot \min_k m_k(B) \cdot B .
+\end{equation}
+On the RTX 3050 Laptop ($S=16$, 1536 resident threads per SM) this gives $C=24{,}576$ for $B\in\{128,256,512\}$; at $B=64$ the limit of 16 resident blocks per SM binds and $C=16{,}384$. We use thread count as a proxy for the full resource vector of an SM (registers, shared memory, warps); Section~\ref{sec:discussion} discusses what this leaves out.
+
+\subsection{Jobs}
+Job $i$ arrives at time $a_i$, requests $r_i$ threads, and consists of $n_i$ items processed $p_i$ times (passes). Its kernel is a grid-stride loop, so it produces a correct result for any grid size; $r_i$ is therefore a performance request rather than a correctness requirement. Let $s_i$ be the \emph{solo time}: the time to run job $i$ alone with its requested threads. A strategy assigns each running job an allocation $x_i(t)$ in threads; fixed-request strategies use $x_i(t)\in\{0,r_i\}$ and elastic strategies choose $x_i(t)$ in multiples of $B$.
+
+\subsection{Metrics}
+For job $i$ with start $u_i$ and completion $e_i$: wait $=u_i-a_i$, turnaround $=e_i-a_i$, and slowdown $=(e_i-a_i)/s_i$. Makespan is $\max_i e_i$. Tail latency is the 95th percentile of per-job slowdown. Fairness is Jain's index \cite{jain1984quantitative}, $J=(\sum_i y_i)^2/(n\sum_i y_i^2)$, computed over per-job normalized progress $y_i=1/\text{slowdown}_i=s_i/(e_i-a_i)$, not over slowdown itself. A job that runs faster than its solo time (slowdown below 1, possible when an elastic allocator gives it more threads than it requested) has $y_i>1$, which widens the spread of the $y_i$ and lowers $J$; $J$ therefore also reflects heterogeneity of speed-up, and we use maximum and 95th-percentile slowdown as the starvation indicators. Thread utilization is the time-averaged number of allocated threads (capped at $C$) divided by $C$ over the makespan. Utilization measures allocation, not achieved occupancy or throughput.
+
+\section{Scheduling Strategies}\label{sec:method}
+
+\subsection{Execution substrate}
+All kernels (vector add, reduction, naive matrix multiply, and a $5\times5$ convolution with a constant-memory filter) are grid-stride loops over a window $[\mathit{off},\mathit{off}+\mathit{cnt})$ of the job's items. A job's work is issued in slices: each slice is one kernel launch covering at most $\mathit{blocks}\cdot B\cdot\mathit{ipt}$ items, where $\mathit{ipt}$ is a per-kernel items-per-thread constant (256, 256, 1, 32 for the four kernels). Slices bound kernel duration (the Windows display driver kills kernels longer than about 2~s), give round robin a preemption point, and give the elastic strategies a point at which the grid can change. Each job owns a non-blocking stream and preallocated device buffers; the host issues up to 64 outstanding slices per job, records a completion event every 8 slices, and polls events to track progress. For elastic jobs a cursor and a pass counter record the next item and the current pass, so that a slice issued with any grid size resumes at the cursor and every item is processed exactly once per pass; only the tail of the allocation that is not a multiple of the chunk changes between slices.
+
+\subsection{Fixed-request policies}
+These seven policies use $r_i$ rounded up to a multiple of $B$ and, except for \texttt{unlimited}, admit a set of jobs whose total thread count does not exceed $C$ (a job larger than $C$ may run alone).
+\begin{itemize}
+\item \texttt{sequential}: one job at a time in arrival order (baseline).
+\item \texttt{fcfs}: admit in arrival order until the next job would overflow, then wait; no skipping (head-of-line blocking).
+\item \texttt{sjf}: among waiting jobs, fewest requested threads first; stop at the first that does not fit. Thread count, not runtime, is the sort key, since runtime is independent of requested threads in the shuffled mix; the name follows the CPU analogue, but this is a smallest-request-first policy and uses no runtime information (as \texttt{ljf} uses none).
+\item \texttt{ljf}: most threads first; if the largest does not fit, try the next largest (backfilling).
+\item \texttt{round\_robin}: preemptive. A gang is built in queue order from all unfinished arrived jobs that fit within $C$ (skipping those that do not); the gang runs for one quantum (a nominal 5~ms of slices, converted per job using its measured per-slice time) and its members then move to the back of the queue. The whole gang is drained (stream-synchronized) after each quantum, so the effective quantum is at least 5~ms and each switch includes a synchronization gap; we did not measure the actual quantum length.
+\item \texttt{unlimited}: no admission control. Every arrived job launches immediately and the hardware block scheduler queues excess blocks.
+\item \texttt{sjf\_time}: non-preemptive and rigid (exactly the requested threads); among waiting jobs, shortest estimated solo time first, admitting any queued job that fits the free capacity (backfilling). The estimate is the one used by the elastic allocators, solo time times remaining fraction, which for a job that has not started equals $s_i$. It therefore differs from \texttt{sjf} in both the sort key and the backfilling.
+\end{itemize}
+
+\subsection{Moldable policy}
+\texttt{moldable\_fcfs} serves jobs in arrival order but lets a job start with fewer threads than requested. For the head of the queue, let $f$ be the free threads rounded down to a multiple of $B$; the job starts with $\min(r_i,f)$ threads if this is at least $\max(B,\lfloor r_i/8\rfloor_B)$, and otherwise waits. The allocation is fixed once the job starts.
+
+\subsection{Elastic policies}
+In the elastic policies every arrived job starts immediately with at least one block, so wait is essentially zero, and the scheduler redistributes the $G=\lfloor C/B\rfloor$ available blocks among the $K$ running jobs. Allocations are recomputed on every arrival and completion; all elastic policies except equal share also recompute every 100~ms because remaining work changes continuously. The estimate of remaining time for job $i$ is $\rho_i=s_i\cdot(1-\text{fraction of items processed})$, which uses the measured solo time; this is an oracle-style estimate, and Section~\ref{sec:discussion} notes the consequence. Algorithm~\ref{alg:elastic} gives the allocator. In the text we refer to the four elastic strategies (\texttt{elastic\_equal}, \texttt{elastic\_work}, \texttt{elastic\_srpt}, \texttt{elastic\_surplus}) as equal share, work-proportional, SRPT-style, and surplus allocation. Equal share needs no runtime information; the other three use $\rho_i$. Among the fixed-request and moldable policies only \texttt{sjf\_time} does.
+
+\begin{algorithm}[t]
+\caption{Elastic block allocation (recomputed on arrival, completion, and every 100~ms for all variants except equal share).}\label{alg:elastic}
+\begin{algorithmic}[1]
+\REQUIRE running jobs $\mathcal{R}$, $K=|\mathcal{R}|$, capacity $G$ in blocks, requested blocks $\kappa_i=\lceil r_i/B\rceil$, policy $\in\{\textsc{Eq},\textsc{Work},\textsc{Srpt},\textsc{Surp}\}$
+\ENSURE blocks $b_i\ge 1$ for each $i\in\mathcal{R}$
+\STATE $b_i\gets 1$ for all $i$
+\IF{$K\ge G$}
+  \RETURN \COMMENT{every job keeps one block}
+\ENDIF
+\IF{policy $=\textsc{Eq}$}
+  \STATE $b_i\gets \lfloor G/K\rfloor + [\,i < G \bmod K\,]$ \COMMENT{running order}
+\ELSIF{policy $=\textsc{Surp}$}
+  \STATE $b_i\gets\max(1,\kappa_i)$; \ $\Sigma\gets\sum_i b_i$
+  \IF{$\Sigma>G$}
+    \STATE $b_i\gets\max(1,\lfloor b_i G/\Sigma\rfloor)$; trim the largest $b_i$ until $\sum_i b_i\le G$
+  \ENDIF
+  \STATE $\rho_i\gets s_i\cdot\text{remaining\_fraction}(i)$; \ $R\gets G-\sum_i b_i$; \ $W\gets\sum_i\rho_i$
+  \STATE $b_i\gets b_i+\lfloor R\rho_i/W\rfloor$; give leftover blocks by largest fractional part
+\ELSE
+  \STATE $\rho_i\gets s_i\cdot\text{remaining\_fraction}(i)$
+  \IF{policy $=\textsc{Work}$}
+    \STATE $R\gets G-K$; \ $W\gets\sum_i\rho_i$
+    \STATE $b_i\gets b_i+\lfloor R\rho_i/W\rfloor$; give leftover blocks by largest fractional part
+  \ELSE
+    \STATE sort jobs by $\rho_i$ ascending; $\mathit{sat}\gets\max(1,\lfloor G/2\rfloor)$; $\mathit{left}\gets G$
+    \FOR{$q=1$ \TO $K$ (sorted order)}
+      \STATE $\mathit{avail}\gets \mathit{left}-(K-q)$ \COMMENT{reserve a block for each job still to be served}
+      \STATE $b_{(q)}\gets \max(1,\min(\mathit{sat},\mathit{avail}))$; \ $\mathit{left}\gets\mathit{left}-b_{(q)}$
+    \ENDFOR
+    \STATE give any remaining blocks to the longest job
+  \ENDIF
+\ENDIF
+\STATE $x_i\gets b_i\cdot B$ \COMMENT{applies to slices issued from now on}
+\end{algorithmic}
+\end{algorithm}
+
+Equal share is oblivious to job length. Work-proportional share gives each job one block plus a share of the rest in proportion to its remaining time, so long jobs receive most of the capacity and short jobs receive little. The SRPT-style rule gives the shortest job up to half the capacity, then the next shortest, and so on, with a one-block floor for all. The surplus variant (\texttt{elastic\_surplus}) is an ablation rather than a proposed allocator: every job keeps its requested thread count (scaled down proportionally, with a one-block floor, only if the requests together exceed capacity), and the capacity left idle is shared out on top in proportion to remaining time. It isolates the effect of honoring the request while still letting jobs grow into idle capacity. A new allocation takes effect for slices issued after the change; slices already queued on the stream run with the old grid, so the effective reaction delay is bounded by the 64-slice outstanding window.
+
+\section{Experimental Setup}\label{sec:setup}
+
+\textbf{Platform.} NVIDIA GeForce RTX 3050 Laptop GPU (Ampere, compute capability 8.6, 16 SMs, 1536 resident threads per SM, 4~GB), CUDA 12.0, Windows 11, MSVC 14.39. The GPU also drives the display (WDDM mode). No other GPU workload ran during the experiments.
+
+\textbf{Job mix.} Each experiment has 14 jobs: the thread requests $\{768, 1536, 3072, 6144, 12288, 18432, 21504\}$, two jobs each. Kernels cycle over vector add, reduction, naive matrix multiply, and $5\times5$ convolution. Data sizes $\{8,16,32,48,64,96,128\}$~MiB are assigned to jobs by a seeded shuffle that is independent of the thread request (the default ``shuffled'' mix), so a job that requests few threads may have a lot of work. In the ``proportional'' mix the data size grows with the request. Iteration counts per kernel (500, 400, 1, 200 passes) make the solo times range over more than two orders of magnitude (from about 0.01~s to 2.1~s in the seed-1 job set at $\phi=0.25$). The kernel of a job is fixed by its request class and sample index (kernel $=(i+2s) \bmod 4$ for request class $i$ and sample $s$), so request and kernel type are correlated across the 14 jobs, although request and data size are not in the shuffled mix. All buffers are preallocated.
+
+\textbf{Arrivals.} Arrival times are drawn uniformly over a window of length $\phi\sum_i s_i$, where $\phi$ is the arrival fraction and $s_i$ the solo times measured at the requested thread count. Small $\phi$ is a burst (high load), large $\phi$ is sparse. Each experiment fixes the arrivals and runs all strategies on the same job set.
+
+\textbf{Experiments.}
+\emph{E1 (load sweep):} $\phi\in\{0.1,0.25,0.5,1.0\}$, $B=256$, \NumSeedsA{} seeds. \emph{E2 (block size):} $B\in\{128,256,512\}$, $\phi=0.25$, \NumSeedsB{} seeds. \emph{E3 (proportional mix):} proportional data sizes, $\phi=0.25$, $B=256$, \NumSeedsB{} seeds. In E1 and E2 the job-size shuffle is derived from the seed (work seed $1000+\text{seed}$), so runs with the same seed at different $\phi$ share a job-size shuffle, and E2 uses the same eight job-size shuffles and uniform arrival draws as E1 at $\phi=0.25$. The arrival times are not identical, however: they are scaled by the sum of solo times, and in E2 the scheduler computes that sum once, at the first block size ($B=128$), and reuses the resulting arrival times for $B=256$ and $B=512$, so E2 arrivals differ from E1 arrivals by the ratio of the two solo-time sums (for seed 1, 6.36~s in E2 versus 5.65~s in E1). Its $B=256$ condition is therefore a similar, not identical, replicate of the E1 condition with fresh timing. In E3 data sizes are tied to the request, and arrivals vary with the seed.
+
+\textbf{Correctness.} Every run of the campaign (E1, E2, and E3, all twelve strategies) was executed with the \texttt{--check} option: after every strategy run, sampled output elements of vector add, matrix multiply, and convolution are compared against CPU references (the reduction output is not sampled in this check). The campaign script aborts on any failed check, and all runs completed, so every run passed its spot checks. This is a sampled check, not a full verification; it is the test that motivates changing the grid between slices.
+
+\textbf{Statistics.} A \emph{run} is one job set (one load level and seed) on which all twelve strategies are executed, so strategies are compared pairwise within runs. The ``best fixed-request strategy'' for a metric is the one among fcfs, sjf, ljf, round robin, unlimited, and sjf\_time with the best mean of that metric over the pooled runs (sjf for makespan, by a margin of only 2~ms over ljf; sjf\_time for mean turnaround; unlimited for mean slowdown; round robin for maximum and 95th-percentile slowdown and for utilization); in per-condition comparisons it is re-selected within that condition. For each run the improvement is the percentage reduction of the metric relative to that strategy (percentage increase for utilization). We report the mean over runs with a 95\% $t$-interval across runs, the median, and the two-sided Wilcoxon signed-rank $p$-value on the paired values; paired $t$-test $p$-values are in Table~\ref{tab:impr}. The headline pools the 32 E1 runs (four $\phi$ times eight seeds). Runs with the same seed at different $\phi$ share the job-size shuffle, so the pooled $p$-values are optimistic and the per-$\phi$ results ($n=8$) are the more conservative evidence. With $n=8$ the smallest attainable Wilcoxon $p$ is 0.0078; zero differences are dropped by the signed-rank test, which matters only for comparisons between nearly identical policies. No correction for multiple comparisons is applied, and the paper reports several dozen tests, so isolated $p$ values near 0.05 should be read as suggestive. Selecting the best fixed policy on the same data favors the baseline, which makes the reported gains conservative. For robustness we also compute, in each of the eight conditions (E1 at four $\phi$, E2 at three $B$, E3), the \emph{regret} of a strategy: its mean metric over the eight seeds divided by the lowest mean among all twelve strategies in that condition (1.0 is best).
+
+\textbf{Measurement caveats.} The scheduler is a host thread that polls CUDA events; its timing resolution is therefore bounded by polling latency and by the 8-slice event interval. Solo times are re-measured for each block size and for each run; seed 1 gave a sum of solo times of 5.65~s in the E1 run at $\phi=0.25$ and 6.38~s in the E2 run at $B=256$, and over the eight seeds these two sums differ by 3--13\%, so run-to-run timing variation is appreciable, and slowdown is relative to the solo time measured in the same run.
+
+\section{Results}\label{sec:results}
+
+All numbers are computed from the stored per-run result files of the full campaign (\texttt{data/exp3}) by \texttt{analysis/paper\_analysis.py} and \texttt{analysis/extra\_numbers.py}. Improvements are percentage reductions relative to the best fixed-request strategy (Section~\ref{sec:setup}), given as mean $\pm$ half-width of the 95\% $t$-interval across paired runs, with the median in parentheses where useful.
+
+\subsection{Main comparison}
+Table~\ref{tab:main} summarizes all twelve strategies at $\phi=0.25$ ($n=8$ seeds). Sequential execution gives a makespan of 7.33~s. The six other fixed-request policies lie between 4.02~s (sjf) and 4.39~s (round robin), with \texttt{sjf\_time} at 4.12~s, and \texttt{moldable\_fcfs} is at 4.24~s. The elastic allocators reduce the makespan to 2.33~s (SRPT-style), 2.38~s (equal share), 2.41~s (surplus), and 2.49~s (work-proportional). Pooled over the 32 E1 runs, the SRPT-style allocator reduces makespan by 30.2\% $\pm$ 5.6 (median 32.7\%, Wilcoxon $p<0.001$) relative to the best fixed-request strategy, sjf (Table~\ref{tab:impr}); equal share by 28.7\% $\pm$ 5.9 (median 31.2\%), surplus by 28.4\% $\pm$ 5.7 (median 30.8\%), and work-proportional by 26.6\% $\pm$ 5.9 (median 28.0\%), all with $p<0.001$. Relative to sequential execution the reductions are 52.0\% $\pm$ 7.7 (SRPT-style), 51.2\% $\pm$ 7.6 (equal), 51.1\% $\pm$ 7.5 (surplus), and 50.1\% $\pm$ 7.4 (work-proportional).
+
+Mean turnaround at $\phi=0.25$ falls from 0.910~s (\texttt{sjf\_time}) to 0.416~s for the SRPT-style allocator, 0.507~s for equal share, 0.622~s for surplus, and 0.877~s for work-proportional. Pooled over the 32 runs the reductions relative to \texttt{sjf\_time} are 55.8\% $\pm$ 6.6 (median 60.8\%) for SRPT-style, 45.2\% $\pm$ 12.1 (median 59.2\%) for equal share, and 38.0\% $\pm$ 13.8 (median 51.4\%) for surplus, all $p<0.001$. The work-proportional allocator's turnaround reduction, 15.2\% $\pm$ 19.9 (median 29.9\%), is not significant ($p=0.22$). Time-averaged thread utilization at $\phi=0.25$ is 0.883 (equal), 0.894 (work), 0.888 (SRPT-style), and 0.898 (surplus) against 0.35--0.45 for the non-sequential fixed-request policies (0.39 for \texttt{sjf\_time}) and 0.165 for sequential execution; pooled over E1, the elastic increase over the best fixed policy (round robin) is 95.4\% $\pm$ 15.7 for equal share and 96.0\% $\pm$ 15.6 for SRPT-style ($p<0.001$). This increase is largely by construction, because the elastic allocators hand out the whole block budget whenever fewer jobs than blocks are running, whereas a fixed-request policy cannot exceed the requests; it is a measure of allocation, not evidence of higher throughput. In the timeline of one seed (Fig.~\ref{fig:timeline}), under fcfs jobs wait behind a blocked queue head (the gap between an arrival marker and the start of its bar) and the last job ends at about 4.1~s; under unlimited every job starts at arrival, but the long jobs overlap and the last ends at about 4.0~s; under elastic equal every job also starts at arrival, and the last ends at about 2.3~s.
+
+\begin{table*}[t]
+\centering
+\caption{All strategies at $\phi=0.25$ (E1, block size 256, $n=8$ seeds); mean $\pm$ 95\% $t$-interval half-width across seeds. Jain's index is computed over normalized progress $1/\text{slowdown}$. Slowdown is turnaround divided by solo time at the requested thread count.}\label{tab:main}
+\footnotesize
+\resizebox{\textwidth}{!}{\tabinput{tables/T1_e1_frac025.tex}{T1 (strategy summary)}}
+\end{table*}
+
+\subsection{Effect of load}
+Figures~\ref{fig:load_makespan} and \ref{fig:load_turnaround} vary the arrival fraction $\phi$ (small $\phi$ is a burst, large $\phi$ is sparse), and Table~\ref{tab:load} gives the makespan gains per $\phi$ ($n=8$ each; the best fixed policy is re-selected per $\phi$: \texttt{sjf\_time} at 0.1 and 0.5, sjf at 0.25, ljf at 1.0). The makespan gain of equal-share allocation over the best fixed policy is 35.8\% $\pm$ 14.5 at $\phi=0.1$, 39.1\% $\pm$ 11.4 at $\phi=0.25$, 26.2\% $\pm$ 10.0 at $\phi=0.5$, and 13.1\% $\pm$ 8.5 at $\phi=1.0$, each with $p=0.0078$, the smallest attainable at $n=8$. The gain is therefore largest under bursty and moderate load and shrinks as arrivals spread out; the intervals at $\phi=0.1$ and $0.25$ overlap, so we do not claim a ranking between them. A plausible reason is that under sparse arrivals the makespan is bounded below by the arrival window (at $\phi=1.0$ sequential execution takes 9.72~s and equal share 7.77~s, and all fixed-request policies are near 9.0~s), so no allocation policy can remove much. The other elastic allocators show the same trend: SRPT-style 40.3, 40.6, 26.2, 13.1\%; surplus 35.5, 38.1, 26.2, 13.1\%; work-proportional 30.9, 35.7, 26.0, 13.0\% (all $p=0.0078$ except work-proportional at $\phi=0.1$ and 0.25, $p=0.016$). At $\phi\ge0.5$ the four elastic allocators are indistinguishable in makespan.
+
+Turnaround behaves differently, and the allocators separate. The best fixed policy for turnaround is \texttt{sjf\_time} at $\phi\le0.5$ and unlimited at $\phi=1.0$. The SRPT-style turnaround reduction is 39.8\% $\pm$ 14.5 at $\phi=0.1$, 53.0\% $\pm$ 16.8 at 0.25, 62.3\% $\pm$ 11.8 at 0.5, and 67.7\% $\pm$ 7.3 at 1.0, all with $p=0.0078$. Equal share is 8.5\% $\pm$ 24.4 at $\phi=0.1$ (Wilcoxon $p=0.31$, not significant), 42.2\% $\pm$ 31.6 ($p=0.023$) at 0.25, 61.9\% $\pm$ 11.8 at 0.5, and 67.8\% $\pm$ 7.3 at 1.0 (both $p=0.0078$). Under sparse arrivals, then, elasticity helps individual jobs much more than it helps the makespan, because a job that arrives into a nearly empty machine can use it all, while under the heaviest burst only the SRPT-style allocator keeps a significant turnaround gain. Work-proportional allocation is significantly \emph{worse} than \texttt{sjf\_time} at $\phi=0.1$ ($-40.5\%\pm31.1$, $p=0.016$) and not significantly different at 0.25 ($-1.3\%\pm50.4$, $p=0.74$). The moldable policy shows no significant makespan gain at any $\phi$; at $\phi=0.1$ its mean makespan is worse than the best fixed policy ($-26.0\%\pm49.8$, Wilcoxon $p=0.039$, although the $t$-interval is wide and the paired $t$-test gives $p=0.24$), and at the other three levels it is within 8\% of it ($-7.3\%\pm15.3$ at $\phi=0.25$).
+
+\begin{figure}[t]
+\centering
+\figorbox{figures/fig_load_makespan.pdf}{\linewidth}{fig\_load\_makespan.pdf (makespan versus arrival fraction)}
+\caption{Makespan versus load intensity $1/\phi$ for each strategy (mean over \NumSeedsA{} seeds; error bars show the 95\% $t$-interval half-width). Larger $1/\phi$ is a burstier arrival pattern.}\label{fig:load_makespan}
+\end{figure}
+\begin{figure}[t]
+\centering
+\figorbox{figures/fig_load_turnaround.pdf}{\linewidth}{fig\_load\_turnaround.pdf (mean turnaround versus arrival fraction)}
+\caption{Mean turnaround versus load intensity $1/\phi$ (mean over \NumSeedsA{} seeds; 95\% $t$-interval).}\label{fig:load_turnaround}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Makespan gain over the best fixed-request strategy by arrival fraction $\phi$ ($n=8$ seeds each). Fixed, Eq., SRPT, and Surp.\ are mean makespans of the best fixed policy (re-selected per $\phi$), \texttt{elastic\_equal}, \texttt{elastic\_srpt}, and \texttt{elastic\_surplus}; gains are mean $\pm$ 95\% $t$-interval half-width in percent. Mold.\ is \texttt{moldable\_fcfs}.}\label{tab:load}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{\tabinput{tables/T5_load.tex}{T5 (load sweep)}}
+\end{table}
+
+\subsection{Latency, slowdown, and fairness}
+At $\phi=0.25$ (Table~\ref{tab:main}, Fig.~\ref{fig:cdf}) the allocators differ most in the tail. The SRPT-style allocator attains the lowest mean slowdown (1.34), maximum slowdown (3.1), and 95th-percentile slowdown (2.76) of all twelve strategies; pooled over E1 its mean-slowdown reduction relative to the best fixed policy (unlimited) is 45.6\% $\pm$ 5.2, and its maximum- and 95th-percentile-slowdown reductions relative to round robin are 37.9\% $\pm$ 11.0 and 41.5\% $\pm$ 8.4 (all $p<0.001$). Equal share is intermediate: mean slowdown improves by 23.5\% $\pm$ 10.7 (Wilcoxon $p<0.001$), but its maximum and 95th-percentile slowdown are not significantly different from round robin's ($-1.7\%\pm21.2$, $p=0.82$; $5.9\%\pm16.7$, $p=0.57$). The surplus variant behaves like equal share (mean slowdown $19.3\%\pm6.5$ better, $p<0.001$; maximum $-12.3\%\pm27.2$, $p=0.98$; 95th percentile $0.1\%\pm18.9$, $p=0.56$). The work-proportional allocator is worse than the best fixed policies on all three: pooled mean slowdown $-134.0\%\pm67.2$ relative to unlimited (7.75 versus 3.17 at $\phi=0.25$), and maximum slowdown $-442.9\%\pm200.3$ relative to round robin (42.9 versus 6.5 at $\phi=0.25$), the starvation expected from a policy that gives most capacity to long jobs. Among the fixed-request policies, unlimited (no admission control) and round robin (preemption) have far smaller maximum slowdown (8.3 and 6.5) than fcfs, sjf, ljf, and \texttt{sjf\_time} (34.3, 94.3, 45.7, and 37.0), at a somewhat higher makespan (4.26 and 4.39~s against 4.02--4.14~s).
+
+Jain's index over normalized progress $1/\text{slowdown}$ at $\phi=0.25$ is 0.75--0.83 for the non-sequential fixed-request policies and 0.83 for the moldable policy (0.42 for sequential), against 0.44 (equal), 0.35 (work-proportional), 0.51 (SRPT-style), and 0.45 (surplus) for the elastic allocators. Elastic allocation therefore scores lower on this index, including the SRPT-style allocator that has the best slowdown tail. This is because the index is computed on progress: under elastic allocation many jobs finish faster than their solo time at the requested thread count (slowdown below 1, visible in Fig.~\ref{fig:cdf}), so their progress exceeds 1 and the spread of progress values grows. The index should thus be read as a measure of uneven speed-up, and the maximum and 95th-percentile slowdown above as the better indicators of starvation; among the elastic allocators, clear starvation occurs only for the work-proportional one.
+
+\begin{figure}[t]
+\centering
+\figorbox{figures/fig_slowdown_cdf.pdf}{\linewidth}{fig\_slowdown\_cdf.pdf}
+\caption{Empirical CDF of per-job slowdown at $\phi=0.25$, pooled over the 8 seeds (112 jobs per strategy).}\label{fig:cdf}
+\end{figure}
+
+\begin{table*}[t]
+\centering
+\caption{E1 pooled over the 32 runs: improvement of each non-fixed strategy over the best fixed-request strategy for that metric (positive is better; for utilization, positive is an increase). Mean improvement is shown $\pm$ the 95\% $t$-interval half-width; $p$ values are two-sided Wilcoxon signed-rank and paired $t$-test.}\label{tab:impr}
+\footnotesize
+\resizebox{\textwidth}{!}{\tabinput{tables/T2_improvement.tex}{T2 (improvement)}}
+\end{table*}
+
+\subsection{Utilization and allocation}
+Fig.~\ref{fig:util} reports time-averaged thread utilization at $\phi=0.25$. Fig.~\ref{fig:alloc} compares, for each job, the thread count it requested with the time-averaged allocation it received under the elastic allocators shown; for the non-preemptive fixed-request policies the two coincide by construction (round robin's time average is lower because it counts time spent queued). Under \texttt{elastic\_equal} and \texttt{elastic\_srpt} the time-averaged allocation depends only weakly on the request: jobs that requested 768 or 1536 threads often receive several thousand threads on average (the mean over jobs requesting 768 threads is roughly 10{,}500--10{,}700 under both), a few jobs reach the capacity cap of 24,576, and some large requesters (12,288 threads or more) receive less than they requested. Under \texttt{elastic\_surplus} the allocation follows the request more closely, by construction (about 5{,}400 on average for 768 requested threads versus about 13{,}800 for 18,432 or 21,504). Fig.~\ref{fig:timeline} shows, for one seed, the start and completion time of each job under fcfs, unlimited, and elastic equal. Utilization measures allocated threads, not achieved occupancy or throughput.
+
+\begin{figure}[t]
+\centering
+\figorbox{figures/fig_utilization.pdf}{\linewidth}{fig\_utilization.pdf}
+\caption{Time-averaged thread utilization (allocated threads over capacity) per strategy at $\phi=0.25$ (mean of 8 seeds; error bars show the 95\% $t$-interval half-width).}\label{fig:util}
+\end{figure}
+\begin{figure}[t]
+\centering
+\figorbox{figures/fig_alloc_vs_request.pdf}{\linewidth}{fig\_alloc\_vs\_request.pdf}
+\caption{Time-averaged allocated threads versus requested threads for each job under the elastic allocators at $\phi=0.25$ (8 seeds pooled). The dotted line is allocation equal to request.}\label{fig:alloc}
+\end{figure}
+\begin{figure*}[t]
+\centering
+\figorbox{figures/fig_timeline.pdf}{0.9\textwidth}{fig\_timeline.pdf (per-job start and completion over time, fixed-request versus elastic)}
+\caption{Job timeline for one seed ($\phi=0.25$, seed 1). Each bar spans a job's start to completion and is colored by kernel; triangles mark arrivals, so the gap between a triangle and its bar is the waiting time. From top to bottom: fcfs, unlimited, and elastic equal.}\label{fig:timeline}
+\end{figure*}
+
+\subsection{Surplus-sharing ablation}
+\texttt{elastic\_surplus} tests whether an elastic scheduler should preserve each job's request and share only idle capacity. In makespan it is almost indistinguishable from equal share: pooled over E1 it reduces makespan by 28.4\% $\pm$ 5.7 (equal share 28.7\% $\pm$ 5.9), and its per-$\phi$ gains (35.5, 38.1, 26.2, 13.1\%) differ from equal share's by at most about one point. In mean turnaround it is clearly worse than both equal share and the SRPT-style allocator: 38.0\% $\pm$ 13.8 pooled (equal share 45.2\% $\pm$ 12.1, SRPT-style 55.8\% $\pm$ 6.6), 0.622~s versus 0.507~s and 0.416~s at $\phi=0.25$, and its turnaround gain over \texttt{sjf\_time} is not significant at $\phi=0.1$ ($0.5\%\pm33.2$, $p=0.64$) or 0.25 ($29.0\%\pm33.0$, $p=0.11$). Its mean-slowdown gain (19.3\% $\pm$ 6.5) is slightly below equal share's (23.5\% $\pm$ 10.7), and its maximum and 95th-percentile slowdown are not significantly different from round robin's. The cost is largest in the proportional mix, where surplus is 111.4\% $\pm$ 26.0 worse than \texttt{sjf\_time} in turnaround (equal share 63.2\% $\pm$ 21.0 worse, SRPT-style 4.7\% better). We read this as a negative ablation: honoring requests reserves capacity independent of how much work a job has left, which delays short jobs, whereas the SRPT-style and, to a lesser extent, the equal-share allocators let capacity follow the load. We did not test this mechanism separately. The practical consequence is that the benefit of elasticity comes from re-deciding each job's thread count, not from letting jobs grow into idle capacity on top of their requests.
+
+
+\subsection{Fixed-request and moldable policies}
+Among the fixed-request policies, the makespan differences are small. Pooled over E1 and relative to sjf, ljf and \texttt{sjf\_time} are within 0.4\% on average (not significant), fcfs is 2.9\% $\pm$ 2.0 higher (Wilcoxon $p=0.001$), round robin is 6.5\% $\pm$ 2.3 higher ($p<0.001$), and \texttt{unlimited}, which performs no admission control, is 4.5\% $\pm$ 4.2 higher (Wilcoxon $p=0.058$, paired $t$-test $p=0.024$). Against fcfs, unlimited is 1.7\% $\pm$ 4.1 higher ($p=0.32$). Admission control on requested threads therefore changes makespan little: the hardware block scheduler queues blocks that do not fit, so holding a job back until its requested threads fit does not free resources for others, which is consistent with the makespan being dominated by long jobs that requested few threads and cannot grow (we did not test this directly). The slowdown differences are larger: unlimited and round robin have the lowest mean slowdown of the fixed policies (3.17 and 3.27 versus 4.98--9.43 for fcfs, sjf, ljf, and \texttt{sjf\_time} at $\phi=0.25$). The moldable policy, which lets a job start with a fraction of its request, does not change makespan significantly relative to the best fixed policy ($-8.2\%\pm11.5$, $p=0.10$) or to fcfs ($-4.5\%\pm8.5$, $p=0.55$), and does not change mean turnaround significantly ($-3.4\%\pm5.1$ versus \texttt{sjf\_time}, $p=0.47$). Start-time flexibility alone, without re-allocation after start, did not help in this model.
+
+\textbf{Runtime information in a rigid scheduler.} \texttt{sjf\_time} receives the solo-time estimates of the remaining-time-aware allocators but cannot resize jobs. Pooled over E1 its mean turnaround is 0.835~s against 0.857~s for the thread-count \texttt{sjf}, a mean per-run improvement of only 2.3\% $\pm$ 2.0 (median 1.5\%, Wilcoxon $p=0.0026$); against ljf, which also backfills, it is 1.7\% $\pm$ 2.6 ($p=0.044$). Over the eight conditions, the mean improvement over \texttt{sjf} ranges from 0.6\% to 5.9\%, and it is 1.6\% $\pm$ 7.5 ($p=0.55$) in E1 at $\phi=0.25$. Its pooled makespan is not significantly different from that of \texttt{sjf} ($-0.4\%\pm0.8$, $p=0.95$). The effect is larger on slowdown (pooled mean of per-run mean slowdown 4.75 versus 6.36, and of maximum slowdown 38.4 versus 57.6), but both remain well above unlimited (2.67 and 6.8). Against this informed rigid baseline, the elastic turnaround gains reported above remain, including that of equal share, which uses no runtime estimate.
+
+\subsection{Block size}
+Fig.~\ref{fig:block} and Table~\ref{tab:block} repeat the comparison for $B\in\{128,256,512\}$ at $\phi=0.25$ with eight seeds. The capacity is the same (24,576 threads) for all three. The absolute makespan of the elastic allocators is nearly independent of $B$ (equal share 2.60, 2.61, and 2.62~s; SRPT-style 2.56, 2.55, and 2.59~s; surplus 2.62, 2.63, and 2.66~s), while the fixed-request policies are faster at $B=512$ (for example ljf 4.45, 4.38, and 4.19~s; unlimited 4.73, 4.62, and 4.37~s). The makespan gain of equal share over the best fixed policy (ljf at 128 and 256, sjf at 512) is 39.8\% $\pm$ 10.8, 38.6\% $\pm$ 11.1, and 35.9\% $\pm$ 9.7 at $B=128$, 256, and 512 (SRPT-style 40.8\% $\pm$ 8.9, 40.1\% $\pm$ 8.7, and 36.8\% $\pm$ 7.1; surplus 39.1\%, 38.0\%, and 34.7\%), each with $p=0.0078$; the gain at $B=512$ is about 3--4 percentage points smaller, a spread smaller than the interval half-widths, so we cannot distinguish the block sizes. Mean turnaround gains over \texttt{sjf\_time}, the best fixed policy at all three, are 41.3\% $\pm$ 30.1, 39.7\% $\pm$ 31.8, and 38.3\% $\pm$ 31.5 for equal share ($p=0.039$ at each), 52.1\% $\pm$ 17.5, 51.8\% $\pm$ 17.2, and 51.3\% $\pm$ 17.5 for the SRPT-style allocator ($p=0.0078$ at each), and 30.7\%, 28.8\%, and 26.0\% for surplus ($p=0.055$ to 0.086, with intervals of about $\pm$33 points); the work-proportional allocator's turnaround gain is not significant at any $B$. Larger blocks coarsen the allocation grain ($G$ falls from 192 at $B=128$ to 48 at $B=512$), but at 14 jobs this did not visibly affect the elastic results; we did not investigate why the fixed-request policies improve at $B=512$. Block size is a global setting here, not tuned per kernel. Because E2 reuses the eight E1 job-size shuffles (with rescaled arrival times, Section~\ref{sec:setup}), these are not independent replications of the $\phi=0.25$ result.
+
+\begin{figure}[t]
+\centering
+\figorbox{figures/fig_block.pdf}{\linewidth}{fig\_block.pdf}
+\caption{Makespan for block sizes 128, 256, and 512 (mean of \NumSeedsB{} seeds; 95\% $t$-interval half-width).}\label{fig:block}
+\end{figure}
+\begin{table*}[t]
+\centering
+\caption{Makespan and mean turnaround by block size $B$ at $\phi=0.25$ (E2, $n=8$ seeds; mean $\pm$ 95\% $t$-interval half-width).}\label{tab:block}
+\footnotesize
+\resizebox{\textwidth}{!}{\tabinput{tables/T3_compact.tex}{T3 (block size)}}
+\end{table*}
+
+\subsection{Proportional mix}
+When data size grows with the request (E3, $\phi=0.25$, $B=256$, eight seeds), the advantage of the simple elastic allocators disappears and reverses. Equal share is no better than the best fixed policy: its makespan is 2.55~s against 2.40~s for ljf (6.1\% $\pm$ 6.0 higher, signed-rank $p=0.078$, not significant), and its mean turnaround is 1.171~s against 0.714~s for \texttt{sjf\_time} (63.2\% $\pm$ 21.0 higher, $p=0.0078$). Work-proportional allocation is worse still (makespan 13.8\% $\pm$ 6.0 and turnaround 118.4\% $\pm$ 23.2 higher), as is the surplus variant (8.0\% $\pm$ 6.9 and 111.4\% $\pm$ 26.0 higher). Only the SRPT-style allocator beats or matches the best fixed policy: its makespan of 2.25~s is 6.3\% $\pm$ 3.7 below ljf ($p=0.016$), and its turnaround of 0.678~s is 4.7\% $\pm$ 9.4 below \texttt{sjf\_time}, which is not distinguishable from zero ($p=0.38$); it also has the lowest mean slowdown (2.22), maximum slowdown (4.7), and 95th-percentile slowdown (4.37) of all strategies, with \texttt{sjf\_time} next (2.61, 5.1, and 4.64). Ordering by estimated time adds little here to ordering by request (turnaround 0.714~s versus 0.730~s for sjf), as one would expect when the request already tracks the work. Relative to sequential execution (3.69~s) all four elastic allocators still reduce makespan (equal 31.0\% $\pm$ 3.2, SRPT-style 39.0\% $\pm$ 2.0, surplus 29.8\% $\pm$ 3.9, work-proportional 25.9\% $\pm$ 3.7). Thread utilization is higher under elastic allocation (0.97 versus at most 0.92 for the fixed policies), but this does not translate into lower makespan or turnaround for three of the four, so utilization of allocated threads is not a sufficient proxy for performance. Moldable and unlimited are also worse than ljf here (makespan 28.7\% $\pm$ 19.2 and 22.3\% $\pm$ 6.9 higher), and the elastic Jain index (0.25--0.36) is again below that of the non-sequential fixed policies (0.65--0.86). Fig.~\ref{fig:prop} and Table~\ref{tab:prop} give the details. This is a boundary of the method: when the request is already informative about the work, as in this mix, the fixed-request policies place threads where the work is, and a scheduler that ignores job length (equal share), lets long jobs dominate (work-proportional), or honors requests regardless of remaining time (surplus) loses in turnaround to a policy such as \texttt{sjf\_time} or sjf that favors the right jobs. We did not test this explanation directly.
+
+\begin{figure*}[t]
+\centering
+\figorbox{figures/fig_prop_mix.pdf}{0.78\textwidth}{fig\_prop\_mix.pdf}
+\caption{Makespan and mean turnaround of all twelve strategies under the shuffled mix (E1, $\phi=0.25$, solid bars) and the proportional mix (E3, light bars), 8 seeds each; mean with 95\% $t$-interval half-width.}\label{fig:prop}
+\end{figure*}
+\begin{table*}[t]
+\centering
+\caption{All strategies under the proportional mix (E3, $\phi=0.25$, block size 256, $n=8$ seeds); mean $\pm$ 95\% $t$-interval half-width. Jain's index is computed over normalized progress $1/\text{slowdown}$.}\label{tab:prop}
+\footnotesize
+\resizebox{\textwidth}{!}{\tabinput{tables/T4_e3_prop.tex}{T4 (proportional mix)}}
+\end{table*}
+
+\subsection{Robustness across conditions}
+Because the best fixed policy and the best elastic allocator vary with the condition, we also compare strategies by worst-case regret over the eight conditions (E1 at four $\phi$, E2 at three $B$, E3), defined in Section~\ref{sec:setup}. Table~\ref{tab:regret} lists, for mean makespan and mean turnaround, the worst regret of each strategy and where it occurs; regret is computed on per-condition means over eight seeds and the conditions are not independent (E2 reuses the E1 job sets at $\phi=0.25$). The SRPT-style allocator is at or within rounding of the lowest mean makespan in all eight conditions and has the lowest mean turnaround in seven (regret 1.003 at $\phi=1.0$), so it is never more than 0.3\% from the best strategy on either metric. Equal share is within 14\% on makespan and 73\% on turnaround, with its worst case in the proportional mix; the surplus variant and work-proportional allocation are within 15--21\% on makespan but up to 2.2--2.3 times the best turnaround. The six non-sequential fixed-request policies are 1.74--1.96 times the best makespan in their worst condition (1.74 for ljf, 1.77 for \texttt{sjf\_time}, 1.96 for round robin) and 3.25--3.49 times the best turnaround (all at $\phi=1.0$), and sequential execution is up to 3.45 and 9.92 times. The informed rigid baseline thus has about the same worst case as the uninformed ones. SRPT-style also ranks first on both metrics in the proportional mix, where the other elastic allocators lose to \texttt{sjf\_time} in turnaround. This recommends the SRPT-style allocator as the default among the strategies studied, with the caveat that its remaining-time estimates are oracle-style (Section~\ref{sec:discussion}).
+
+\begin{table}[t]
+\centering
+\caption{Worst-case regret (mean metric divided by the best strategy's mean in the same condition; maximum over the eight conditions) with the condition where it occurs.}\label{tab:regret}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcc}
+\toprule
+Strategy & Makespan (condition) & Turnaround (condition) \\
+\midrule
+sequential & 3.45 (E1 $\phi{=}0.1$) & 9.92 (E1 $\phi{=}0.5$) \\
+fcfs & 1.87 (E1 $\phi{=}0.1$) & 3.30 (E1 $\phi{=}1$) \\
+sjf & 1.75 (E2 $B{=}128$) & 3.30 (E1 $\phi{=}1$) \\
+ljf & 1.74 (E2 $B{=}128$) & 3.25 (E1 $\phi{=}1$) \\
+round\_robin & 1.96 (E1 $\phi{=}0.1$) & 3.49 (E1 $\phi{=}1$) \\
+unlimited & 1.89 (E1 $\phi{=}0.1$) & 3.25 (E1 $\phi{=}1$) \\
+sjf\_time & 1.77 (E1 $\phi{=}0.25$) & 3.28 (E1 $\phi{=}1$) \\
+moldable\_fcfs & 2.09 (E1 $\phi{=}0.1$) & 3.34 (E1 $\phi{=}1$) \\
+elastic\_equal & 1.13 (E3) & 1.73 (E3) \\
+elastic\_work & 1.21 (E3) & 2.34 (E1 $\phi{=}0.1$) \\
+elastic\_srpt & 1.000 (all) & 1.003 (E1 $\phi{=}1$) \\
+elastic\_surplus & 1.15 (E3) & 2.24 (E3) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\section{Discussion}\label{sec:discussion}
+
+\textbf{Why elasticity helps.} In the shuffled mix a job's request says little about its length. A long job that asked for few threads is latency-bound: it uses a small fraction of the machine for a long time while other SMs idle. Raising its allocation when capacity is free shortens it, and the freed capacity is returned when other jobs arrive. Fixed-request policies cannot do this, and admission control (which reasons about requested threads) did not compensate in our runs. The result is lower makespan, lower mean turnaround, and higher thread utilization; the makespan gain is largest under bursty arrivals (36--41\% at $\phi\le0.25$ for equal share and the SRPT-style allocator) and shrinks to 13\% under sparse arrivals, where the arrival window bounds the makespan, while the turnaround gain grows with sparsity. The surplus ablation shows that the benefit comes from re-deciding each job's thread count rather than from using idle capacity on top of the requests: surplus matches equal share in makespan but loses turnaround.
+
+\textbf{When it would not help.} Elasticity assumes that a job speeds up when given more threads. This fails for kernels that are bandwidth-bound (a vector add saturates DRAM bandwidth with a fraction of the SMs), for kernels with little parallelism, and when co-running jobs contend for cache or memory bandwidth, in which case extra threads from one job slow the others. Our thread-count model does not capture these effects, and its gains are therefore an optimistic measure of what a bandwidth-aware system could achieve with the same allocator. The proportional mix is the clearest case where the request is already informative: there equal share was 6.1\% slower in makespan (not significant) and 63.2\% slower in turnaround than the best fixed policy, work-proportional and surplus were worse, and only the SRPT-style allocator, which uses remaining-time estimates, matched or beat the best fixed policy.
+
+\textbf{Fairness trade-offs and which allocator to use.} The elastic allocators sit at different points on the throughput--fairness curve. Equal share is simple and needs no estimates, and gave significant makespan and turnaround gains in the shuffled mix without a significant change in maximum or 95th-percentile slowdown relative to round robin, but its worst case in the proportional mix is 1.13 (makespan) and 1.73 (turnaround) times the best strategy. Work-proportional share needs a remaining-time estimate and starves short jobs (maximum slowdown 42.9 against 6.5 for round robin at $\phi=0.25$); it is not recommended. The surplus ablation does not pay off (above). SRPT-style share needs the same remaining-time estimate as work-proportional share and, with oracle estimates, was the best allocator on every slowdown metric, within 0.3\% of the best strategy on mean makespan and turnaround in all eight conditions, and the only one that held up in the proportional mix. We therefore recommend the SRPT-style allocator among the strategies studied, with equal share as the estimate-free fallback when remaining times are unknown and the mix is not one where requests track work. Our estimates come from measured solo times and are therefore an upper bound on what a deployed estimator would achieve; an evaluation with noisy or learned estimates is left for future work. This robustness is in line with SRPT's optimality for mean response time \cite{schrage1968proof}, but the theory covers a single server, so we read the agreement as consistent with it rather than explained by it. All elastic allocators have a lower Jain index on normalized progress than the other non-sequential policies, partly because jobs that run faster than their solo time inflate the spread of progress values (Section~\ref{sec:model}).
+
+\textbf{Relation to MPS and MIG.} MPS lets multiple processes share an SM population, and MIG partitions a device into isolated instances \cite{nvidia2025mps,nvidia2025mig}. Both fix the resources that a tenant receives at configuration time. An elastic allocator could be layered on top, deciding how many threads each tenant's kernels should use within the resources the mechanism grants. We did not evaluate this combination.
+
+\textbf{Practicality.} The approach requires that kernels tolerate a changing grid: grid-stride loops with idempotent window processing, issued in slices. This is natural for data-parallel kernels, and is the style of persistent-thread programming \cite{gupta2012persistent}, but not for kernels with block-level cooperation that depends on grid size. Slicing adds launch overhead; we did not separate that overhead from the benefit, and it is included in all strategies. The host polling loop is a single thread and would need to be revisited for many tenants.
+
+\textbf{Is the gain due to runtime information?} The work-proportional, SRPT-style, and surplus allocators use $\rho_i$, derived from solo times measured in the same run, whereas thread-count baselines such as \texttt{sjf} and \texttt{ljf} do not. We therefore ran \texttt{sjf\_time}, a rigid scheduler with the same estimate. It improved pooled mean turnaround over \texttt{sjf} by only 2.3\% and did not improve makespan, while the SRPT-style allocator still lowered turnaround by 55.8\% relative to it. Equal share, which uses no runtime estimate at all, lowered pooled makespan by 28.7\% and turnaround by 45.2\% relative to the best fixed policy for each metric. In this setting the pooled benefit therefore comes mainly from malleability, the ability to resize running jobs, rather than from the information. This does not make the information useless to an elastic allocator: at $\phi=0.1$ the SRPT-style turnaround gain over \texttt{sjf\_time} was 39.8\%, against a non-significant 8.5\% for equal share, and in the proportional mix equal share lost to \texttt{sjf\_time} while the SRPT-style allocator did not. The comparison is also limited: \texttt{sjf\_time} is rigid and non-preemptive, so it cannot act on the estimate once a job has started. A preemptive remaining-time policy with fixed requests was not run and might use the information better.
+
+\textbf{Threats to validity.} The study uses one laptop GPU shared with the display under WDDM, whose time-slicing and driver watchdog may shape behavior; results may not carry over to data-center GPUs or Linux. The mix has 14 synthetic jobs and four kernels, which is small and may not represent production workloads; in the shuffled mix the request is decoupled from the work by design, which is the case in which rigid policies are weakest, and the proportional mix shows the opposite extreme. Elasticity also assumes that job speed scales with thread count, which our measurements did not test per kernel. Every condition has eight seeds, run once each, and run-to-run timing variation is appreciable (repeated solo-time sums differ by 3--13\%); no multiple-comparison correction is applied; the pooled E1 $p$-values treat runs with a shared job-size shuffle as independent, E2 reuses the E1 job sets at $\phi=0.25$, and the regret analysis treats eight non-independent condition means as a summary rather than a test. The scheduler is host-side and polls events, adding timing noise. Thread count is a proxy for SM resources and ignores registers, shared memory, and memory bandwidth. Allocation utilization is not achieved occupancy. Runtime estimates (used by \texttt{sjf\_time} and three elastic allocators) are solo times measured in the same run, and the informed rigid baseline is non-preemptive. The round-robin quantum is nominal because the gang is drained after each quantum. The correctness check samples output elements and does not cover the reduction kernel. We did not measure energy, although block size and concurrency are known to affect it \cite{ikram2022investigating}. Finally, the experiments cover a finite set of seeds and load levels; all intervals are 95\% $t$-intervals across runs.
+
+\section{Conclusion}\label{sec:conclusion}
+We studied GPU job scheduling under a resident-thread budget in which the scheduler may resize a job's thread count while it runs. With grid-stride kernels issued in slices, the SRPT-style allocator reduced makespan by 30.2\% and mean turnaround by 55.8\% relative to the best fixed-request policy for each metric over 32 paired runs, and equal-share allocation, which needs no runtime estimate, by 28.7\% and 45.2\%, while raising allocated-thread utilization from 0.35--0.45 to 0.88--0.90 at $\phi=0.25$ on one GPU (an allocation measure, not achieved occupancy). All runs passed CPU spot checks of kernel outputs. The SRPT-style allocator also had the best slowdown tail and, over eight conditions (four loads, three block sizes, and a proportional mix), was never more than 0.3\% from the best strategy on mean makespan or turnaround, so we recommend it among the strategies studied, subject to the caveat that its remaining-time estimates are oracle-style. A rigid scheduler given the same runtime estimates improved mean turnaround by only 2.3\% over ordering by requested threads, so the gains stem mainly from resizing, although that baseline was non-preemptive. Work-proportional allocation worsened slowdown and starved short jobs, and the surplus ablation, which preserves each job's request, lost turnaround to equal share and SRPT-style allocation, especially in the proportional mix. Moldable start-time sizing and admission control on requested threads gave no significant benefit. The makespan gain was largest under bursty arrivals and shrank under sparse ones, and in a proportional mix in which requests already match work, equal share, work-proportional, and surplus allocation had worse mean turnaround than the best fixed policy. The benefit therefore depends on the allocator and the job mix, and it should also shrink when kernels do not scale with thread count.
+
+\textbf{Future work.} (i) Per-kernel block-size prediction jointly with the thread budget, connecting this scheduler to autotuning of concurrent kernels. (ii) Multi-GPU extension and placement. (iii) Energy and power measurement, building on single-kernel energy studies \cite{ikram2022investigating}. (iv) Integration with MPS or MIG, so that the budget is enforced in hardware or driver rather than by thread count alone. (v) Learned or noisy remaining-time estimators, and bandwidth-aware allocation.
+
+\section*{Data and Code Availability}
+[Placeholder: repository URL and archived DOI for the scheduler source (\texttt{src/sched.cu}), raw per-job CSV files, and analysis scripts will be provided upon acceptance.]
+
+\section*{Acknowledgment}
+[Placeholder.]
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\begin{IEEEbiography}[{\fbox{\parbox[c][1in][c]{0.8in}{\centering\footnotesize Photo}}}]{Author Name}
+(Member, IEEE) [biography placeholder].
+\end{IEEEbiography}
+
+\end{document}

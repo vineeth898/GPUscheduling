@@ -1,0 +1,12 @@
+﻿device: NVIDIA GeForce RTX 3050 Laptop GPU | 16 SMs x 1536 threads/SM | quantum 5.0 ms
+overhead rep -1 done in 251.7 s (all outputs verified)
+overhead rep 0 done in 185.5 s
+overhead rep 1 done in 183.6 s
+overhead rep 2 done in 184.6 s
+overhead rep 3 done in 183.3 s
+overhead rep 4 done in 185.5 s
+overhead rep 5 done in 186.2 s
+overhead rep 6 done in 185.8 s
+overhead rep 7 done in 188.0 s
+overhead rep 8 done in 185.4 s
+overhead rep 9 done in 186.8 s

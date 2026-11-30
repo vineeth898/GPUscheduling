@@ -1,0 +1,36 @@
+build/
+__pycache__/
+*.pyc
+.venv/
+*.nsys-rep
+*.ncu-rep
+*.exe
+*.exp
+*.lib
+
+# LaTeX build files
+*.aux
+*.log
+*.bbl
+*.blg
+*.out
+*.toc
+*.bak
+*.synctex.gz
+*.spl
+
+# IEEE Access template files: not redistributable here, copy them from the official template
+paper/ieeeaccess.cls
+paper/IEEEtran.cls
+paper/IEEEtran.bst
+paper/spotcolor.sty
+paper/*.pfb
+paper/*.tfm
+paper/*.fd
+paper/*.map
+paper/bullet.png
+paper/logo.png
+paper/notaglinelogo.png
+
+# internal working notes
+paper/review.md

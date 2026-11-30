@@ -1,0 +1,31 @@
+Metric,Strategy,Best fixed,n runs,Median impr. (%),Mean impr. (%),Wilcoxon p,t-test p
+Makespan (s),moldable_fcfs,sjf,32,-0.2,-8.2 ± 11.5,0.102,0.131
+Makespan (s),elastic_equal,sjf,32,31.2,28.7 ± 5.9,<0.001,<0.001
+Makespan (s),elastic_work,sjf,32,28.0,26.6 ± 5.9,<0.001,<0.001
+Makespan (s),elastic_srpt,sjf,32,32.7,30.2 ± 5.6,<0.001,<0.001
+Makespan (s),elastic_surplus,sjf,32,30.8,28.4 ± 5.7,<0.001,<0.001
+Mean turnaround (s),moldable_fcfs,sjf_time,32,-0.6,-3.4 ± 5.1,0.465,0.262
+Mean turnaround (s),elastic_equal,sjf_time,32,59.2,45.2 ± 12.1,<0.001,<0.001
+Mean turnaround (s),elastic_work,sjf_time,32,29.9,15.2 ± 19.9,0.217,0.292
+Mean turnaround (s),elastic_srpt,sjf_time,32,60.8,55.8 ± 6.6,<0.001,<0.001
+Mean turnaround (s),elastic_surplus,sjf_time,32,51.4,38.0 ± 13.8,<0.001,<0.001
+Mean slowdown,moldable_fcfs,unlimited,32,-1.1,-14.6 ± 16.5,0.153,0.291
+Mean slowdown,elastic_equal,unlimited,32,30.9,23.5 ± 10.7,<0.001,0.017
+Mean slowdown,elastic_work,unlimited,32,-77.6,-134.0 ± 67.2,<0.001,<0.001
+Mean slowdown,elastic_srpt,unlimited,32,44.7,45.6 ± 5.2,<0.001,<0.001
+Mean slowdown,elastic_surplus,unlimited,32,15.2,19.3 ± 6.5,<0.001,<0.001
+Max slowdown,moldable_fcfs,round_robin,32,-29.5,-87.4 ± 72.1,0.014,0.029
+Max slowdown,elastic_equal,round_robin,32,10.3,-1.7 ± 21.2,0.818,0.479
+Max slowdown,elastic_work,round_robin,32,-260.8,-442.9 ± 200.3,<0.001,<0.001
+Max slowdown,elastic_srpt,round_robin,32,46.9,37.9 ± 11.0,<0.001,<0.001
+Max slowdown,elastic_surplus,round_robin,32,10.1,-12.3 ± 27.2,0.978,0.210
+P95 slowdown,moldable_fcfs,round_robin,32,-5.4,-42.5 ± 43.4,0.166,0.027
+P95 slowdown,elastic_equal,round_robin,32,24.9,5.9 ± 16.7,0.573,0.584
+P95 slowdown,elastic_work,round_robin,32,-185.5,-311.5 ± 139.0,<0.001,<0.001
+P95 slowdown,elastic_srpt,round_robin,32,47.2,41.5 ± 8.4,<0.001,<0.001
+P95 slowdown,elastic_surplus,round_robin,32,17.3,0.1 ± 18.9,0.561,0.395
+Utilization,moldable_fcfs,round_robin,32,-13.8,-15.4 ± 4.9,<0.001,<0.001
+Utilization,elastic_equal,round_robin,32,109.3,95.4 ± 15.7,<0.001,<0.001
+Utilization,elastic_work,round_robin,32,113.6,98.3 ± 15.9,<0.001,<0.001
+Utilization,elastic_srpt,round_robin,32,108.3,96.0 ± 15.6,<0.001,<0.001
+Utilization,elastic_surplus,round_robin,32,108.5,97.7 ± 15.9,<0.001,<0.001
